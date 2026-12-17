@@ -243,7 +243,11 @@ const HORA_APERTURA_MIN = 10 * 60; // 10:00
 function barberiaAbiertaAhora() {
   const nowMX = new Date(Date.now() - 6 * 60 * 60 * 1000); // hora de México (UTC-6)
   const minutos = nowMX.getUTCHours() * 60 + nowMX.getUTCMinutes();
-  return minutos >= HORA_APERTURA_MIN && minutos < getCierreDelDia(nowMX);
+  // Fin de semana la barbería cierra a las 17:00 (el último slot reservable es
+  // 16:00, pero sigue abierta hasta el cierre). Entre semana se usa el cierre
+  // calculado a partir de los slots.
+  const cierre = esFinDeSemana(nowMX) ? 17 * 60 : getCierreDelDia(nowMX);
+  return minutos >= HORA_APERTURA_MIN && minutos < cierre;
 }
 
 const RESPUESTAS_CONFIRMACION_CITA = [
