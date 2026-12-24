@@ -213,11 +213,80 @@ function esFinDeSemana(fechaODateStr) {
   return dia === 0 || dia === 6; // Domingo o Sábado
 }
 
+// ─── Horarios especiales (tabla special_hours: Navidad, Año Nuevo, cierres...) ─
+// Se capturan desde el CRM (Horarios especiales). Se guardan en memoria y se
+// refrescan cada minuto, así las funciones de horario siguen siendo síncronas.
+const horariosEspeciales = new Map(); // 'YYYY-MM-DD' -> { closed, open_time, close_time, note }
+let horariosEspecialesTs = 0;
+
+async function refrescarHorariosEspeciales(force = false) {
+  if (!force && Date.now() - horariosEspecialesTs < 60 * 1000) return;
+  horariosEspecialesTs = Date.now(); // también si falla, para no reintentar en cada mensaje
+  try {
+    const ayer = new Date(Date.now() - 6 * 60 * 60 * 1000 - 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    const { data, error } = await supabase
+      .from('special_hours')
+      .select('date, closed, open_time, close_time, note')
+      .gte('date', ayer);
+    if (error) {
+      console.warn('⚠️ No se pudieron leer los horarios especiales:', error.message);
+      return;
+    }
+    horariosEspeciales.clear();
+    for (const r of data || []) {
+      horariosEspeciales.set(String(r.date).slice(0, 10), {
+        closed: !!r.closed,
+        open_time: r.open_time ? String(r.open_time).slice(0, 5) : null,
+        close_time: r.close_time ? String(r.close_time).slice(0, 5) : null,
+        note: r.note || null,
+      });
+    }
+  } catch (err) {
+    console.warn('⚠️ Error leyendo horarios especiales:', err.message);
+  }
+}
+
+function fechaAYMD(fechaODateStr) {
+  return fechaODateStr instanceof Date
+    ? fechaODateStr.toISOString().slice(0, 10)
+    : String(fechaODateStr).slice(0, 10);
+}
+
+function hhmmAMin(hhmm) {
+  const [h, m] = String(hhmm).split(':').map(Number);
+  return h * 60 + (m || 0);
+}
+
+function minAHHMM(min) {
+  return `${String(Math.floor(min / 60)).padStart(2, '0')}:${String(min % 60).padStart(2, '0')}`;
+}
+
+// Devuelve el horario especial del día, o null si ese día va con horario normal
+function getHorarioEspecial(fechaODateStr) {
+  const esp = horariosEspeciales.get(fechaAYMD(fechaODateStr));
+  if (!esp) return null;
+  if (!esp.closed && (!esp.open_time || !esp.close_time)) return null; // registro incompleto
+  return esp;
+}
+
+// Turnos reservables en un día especial: cada 30 min, el último 1 h antes del
+// cierre (igual que fin de semana, para que una cita de 60 min termine a tiempo).
+function slotsEspeciales(esp) {
+  if (esp.closed) return [];
+  const slots = [];
+  for (let m = hhmmAMin(esp.open_time); m <= hhmmAMin(esp.close_time) - 60; m += 30) slots.push(minAHHMM(m));
+  return slots;
+}
+
 function getSlotsDelDia(fechaODateStr) {
+  const esp = getHorarioEspecial(fechaODateStr);
+  if (esp) return slotsEspeciales(esp);
   return esFinDeSemana(fechaODateStr) ? WEEKEND_SLOTS : ALL_SLOTS;
 }
 
 function getCierreDelDia(fechaODateStr) {
+  const esp = getHorarioEspecial(fechaODateStr);
+  if (esp) return esp.closed ? 0 : hhmmAMin(esp.close_time) - 30; // mismo criterio que fin de semana
   const slots = getSlotsDelDia(fechaODateStr);
   const [h, m] = slots[slots.length - 1].split(':').map(Number);
   return h * 60 + m + 30;
@@ -226,8 +295,20 @@ function getCierreDelDia(fechaODateStr) {
 // Rango de horario a mostrar en mensajes de error, según el día (para no decir
 // "10:00 – 19:30" en sábado/domingo cuando el negocio cierra a las 17:00).
 function getHorarioLabel(fechaODateStr) {
+  const esp = getHorarioEspecial(fechaODateStr);
+  if (esp?.closed) return 'ese día estamos cerrados';
   const slots = getSlotsDelDia(fechaODateStr);
+  if (!slots.length) return 'sin horarios disponibles ese día';
   return `${slots[0]} – ${slots[slots.length - 1]}`;
+}
+
+// Horario de atención de un día (para contestar "¿a qué hora abren/cierran?")
+function infoHorarioDelDia(fechaDate) {
+  const esp = getHorarioEspecial(fechaDate);
+  if (esp?.closed) return { cerrado: true, especial: true, nota: esp.note };
+  if (esp) return { cerrado: false, especial: true, abre: esp.open_time, cierra: esp.close_time, nota: esp.note };
+  const cierraMin = esFinDeSemana(fechaDate) ? 17 * 60 : getCierreDelDia(fechaDate);
+  return { cerrado: false, especial: false, abre: minAHHMM(HORA_APERTURA_MIN), cierra: minAHHMM(cierraMin), nota: null };
 }
 
 // ─── El bot solo conversa cuando la barbería está CERRADA ────────────────────
@@ -243,11 +324,93 @@ const HORA_APERTURA_MIN = 10 * 60; // 10:00
 function barberiaAbiertaAhora() {
   const nowMX = new Date(Date.now() - 6 * 60 * 60 * 1000); // hora de México (UTC-6)
   const minutos = nowMX.getUTCHours() * 60 + nowMX.getUTCMinutes();
+  // Día con horario especial (Navidad, etc.): manda lo capturado en el CRM
+  const esp = getHorarioEspecial(nowMX);
+  if (esp) {
+    if (esp.closed) return false; // cerrado todo el día → el bot atiende
+    return minutos >= hhmmAMin(esp.open_time) && minutos < hhmmAMin(esp.close_time);
+  }
   // Fin de semana la barbería cierra a las 17:00 (el último slot reservable es
   // 16:00, pero sigue abierta hasta el cierre). Entre semana se usa el cierre
   // calculado a partir de los slots.
   const cierre = esFinDeSemana(nowMX) ? 17 * 60 : getCierreDelDia(nowMX);
   return minutos >= HORA_APERTURA_MIN && minutos < cierre;
+}
+
+// ─── Pregunta de horario: "¿a qué hora cierran / abren?" ─────────────────────
+function esPreguntaDeHorario(texto) {
+  const n = normalizarTexto(texto);
+  const pideHora = /\b(a que hora|hasta que hora|desde que hora|que horario|cual es el horario|cual es su horario|horarios? de atencion|horarios? de servicio)\b/.test(n);
+  const hablaDeAbrirCerrar = /\b(abr\w*|cierr\w*|cerr\w*|atiend\w*|trabaj\w*|abiert\w*|horario\w*)\b/.test(n);
+  const abiertoEnFecha = /\b(abren|cierran|estan abiert\w*|estaran abiert\w*|trabajan|atienden)\b/.test(n)
+    && /\b(hoy|manana|pasado|lunes|martes|miercoles|jueves|viernes|sabado|domingo|navidad|nochebuena|ano nuevo|fin de ano|diciembre|enero|\d{1,2} de)\b/.test(n);
+  const hastaQueHora = /\bhasta que hora\b/.test(n);
+  return (pideHora && hablaDeAbrirCerrar) || hastaQueHora || /\bhorarios? de atencion\b/.test(n) || abiertoEnFecha;
+}
+
+// Fechas "con nombre" que parsearFechaPedida no entiende
+function parsearFechaFestiva(texto) {
+  const n = normalizarTexto(texto);
+  const nowMX = new Date(Date.now() - 6 * 60 * 60 * 1000);
+  const anioActual = nowMX.getUTCFullYear();
+  const mkFecha = (mes, dia) => {
+    let d = new Date(Date.UTC(anioActual, mes - 1, dia, 12));
+    if (d.toISOString().slice(0, 10) < nowMX.toISOString().slice(0, 10)) d = new Date(Date.UTC(anioActual + 1, mes - 1, dia, 12));
+    return d;
+  };
+  if (/\bnochebuena\b/.test(n)) return mkFecha(12, 24);
+  if (/\bnavidad\b/.test(n)) return mkFecha(12, 25);
+  if (/\b(fin de ano|nochevieja)\b/.test(n)) return mkFecha(12, 31);
+  if (/\bano nuevo\b/.test(n)) return mkFecha(1, 1);
+  return null;
+}
+
+function lineaHorario(fecha, esHoy, yaCerro = false) {
+  const info = infoHorarioDelDia(fecha);
+  const dia = esHoy ? `Hoy *${formatDateMX(fecha)}*` : `El *${formatDateMX(fecha)}*`;
+  const nota = info.nota ? ` (${info.nota})` : '';
+  if (info.cerrado) return `🚫 ${dia} ${esHoy ? 'estamos' : 'estaremos'} *cerrados*${nota}.`;
+  const especial = info.especial ? ` — *horario especial*${nota}` : '';
+  if (esHoy && yaCerro) return `🕐 ${dia} ya cerramos (atendimos de *${info.abre}* a *${info.cierra}*${especial}).`;
+  return `🕐 ${dia} ${esHoy ? 'atendemos' : 'atendemos'} de *${info.abre}* a *${info.cierra}*${especial}.`;
+}
+
+async function responderHorario(from, texto) {
+  const nowMX = new Date(Date.now() - 6 * 60 * 60 * 1000);
+  const fechaPedida = parsearFechaFestiva(texto) || parsearFechaPedida(texto);
+  const fecha = fechaPedida || nowMX;
+  const esHoy = fechaAYMD(fecha) === fechaAYMD(nowMX);
+
+  const minutosAhora = nowMX.getUTCHours() * 60 + nowMX.getUTCMinutes();
+  const infoHoy = infoHorarioDelDia(nowMX);
+  const yaCerroHoy = infoHoy.cerrado || minutosAhora >= hhmmAMin(infoHoy.cierra);
+  const lineas = [lineaHorario(fecha, esHoy, esHoy && yaCerroHoy)];
+
+  // Si pregunta por hoy (sin fecha) y ya cerramos o hoy es día cerrado, avisamos también el siguiente día
+  let ultimoMostrado = fecha;
+  if (esHoy && !fechaPedida && yaCerroHoy) {
+    const manana = new Date(nowMX); manana.setUTCDate(manana.getUTCDate() + 1);
+    lineas.push(lineaHorario(manana, false));
+    ultimoMostrado = manana;
+  }
+
+  // Aviso de días especiales próximos (hasta 7 días) que no se hayan mostrado ya
+  const yaMostrados = new Set(lineas.length ? [fechaAYMD(fecha), fechaAYMD(ultimoMostrado)] : []);
+  const proximosEspeciales = [];
+  for (let i = 1; i <= 7 && proximosEspeciales.length < 2; i++) {
+    const d = new Date(nowMX); d.setUTCDate(d.getUTCDate() + i);
+    if (yaMostrados.has(fechaAYMD(d))) continue;
+    if (getHorarioEspecial(d)) proximosEspeciales.push(d);
+  }
+  if (proximosEspeciales.length) {
+    lineas.push('');
+    lineas.push('📅 *Ojo, próximos días con horario especial:*');
+    for (const d of proximosEspeciales) lineas.push(lineaHorario(d, false));
+  }
+
+  lineas.push('');
+  lineas.push('Para agendar tu cita escribe *hola* 💈');
+  await chakraSendSession(from, lineas.join('\n'));
 }
 
 const RESPUESTAS_CONFIRMACION_CITA = [
@@ -1541,6 +1704,8 @@ app.post('/webhook', async (req, res) => {
     const msg  = messages[0];
     const from = msg.from;
 
+    await refrescarHorariosEspeciales(); // horarios especiales capturados en el CRM
+
     if (estaPausado(from)) {
       console.log(`⏸️ Automatización pausada para ${from}, se ignora su mensaje`);
       return;
@@ -1625,6 +1790,12 @@ app.post('/webhook', async (req, res) => {
     if (esUbicacion) {
       await chakraSendLocation(from);
       await chakraSendSession(from, `¡Te esperamos! 💈`);
+      return;
+    }
+
+    // ── Pregunta de horario: contesta según el día (normal o especial) ──
+    if (esPreguntaDeHorario(text)) {
+      await responderHorario(from, text);
       return;
     }
 
@@ -3264,6 +3435,8 @@ cron.schedule('0 17 * * *', () => {
 // ─── Inicio ───────────────────────────────────────────────────────────────────
 
 const PORT = process.env.PORT || 3001;
+refrescarHorariosEspeciales(true);
+
 app.listen(PORT, () => {
   console.log(`🚀 Servidor en http://localhost:${PORT}`);
   console.log(`🔑 API Key:   ${CHAKRA_API_KEY   ? '✅' : '❌ FALTA'}`);
